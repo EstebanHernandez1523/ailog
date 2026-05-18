@@ -1,6 +1,6 @@
 # ailog
 
-A file-based AI work log with semantic search. Think `git log`, but for *why* AI agents made changes — searchable by meaning, not just keywords.
+A file-based AI work log with semantic search. Think `git log`, but for _why_ AI agents made changes — searchable by meaning, not just keywords.
 
 AI tools append entries describing their reasoning. You (or another agent) can later search those entries semantically to understand the codebase.
 
@@ -150,3 +150,33 @@ If you want to exclude the embeddings from diffs (they're large float arrays), y
 ## License
 
 MIT
+
+## Development
+
+### Running tests
+
+Install dev dependencies:
+
+```bash
+uv sync --extra dev
+```
+
+Then run the test suite:
+
+```bash
+uv run pytest
+```
+
+For more verbose output:
+
+```bash
+uv run pytest -v
+```
+
+To run a specific test file:
+
+```bash
+uv run pytest tests/test_ailog.py
+```
+
+Tests are configured to run from the `tests/` directory using pytest.
