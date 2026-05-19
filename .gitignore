@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ailog — regenerable embedding cache (cache storage mode); rebuild with `ailog reindex`
+.ailog.cache/

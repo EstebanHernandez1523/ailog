@@ -5,91 +5,42 @@ made changes, searchable later for codebase context.
 """
 
 import json
-import os
-import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Optional
 
 import click
-import numpy as np
 
-AILOG_FILE = ".ailog"
-VOYAGE_MODEL = "voyage-code-3"
-
+from ailog.config import Config, config_path, load_config, write_config
+from ailog.embeddings import embed, embed_query, get_voyage_client
+from ailog.index import ensure_index, upsert_one
+from ailog.search import rank
+from ailog.storage import AILOG_FILE, append_entry, find_log_path, find_repo_root, load_entries
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _find_log_path() -> Path:
-    """Walk up from cwd to find .ailog, or default to cwd."""
-    cwd = Path.cwd()
-    for parent in [cwd, *cwd.parents]:
-        candidate = parent / AILOG_FILE
-        if candidate.exists():
-            return candidate
-    return cwd / AILOG_FILE
+def _resolve(log_path_str: str | None) -> tuple[Path, Config]:
+    """Resolve the .ailog path and its per-repo config."""
+    log_path = Path(log_path_str) if log_path_str else find_log_path()
+    return log_path, load_config(log_path.parent)
 
 
-def _load_entries(log_path: Path) -> list[dict]:
-    if not log_path.exists():
-        return []
-    entries = []
-    with log_path.open() as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-    return entries
+def _ensure_gitignore_entry(repo_root: Path, entry: str) -> bool:
+    """Append `entry` to repo_root/.gitignore if not already present."""
+    gitignore = repo_root / ".gitignore"
+    lines = gitignore.read_text().splitlines() if gitignore.exists() else []
+    if entry in (line.strip() for line in lines):
+        return False
+    with gitignore.open("a") as f:
+        if lines and lines[-1].strip():
+            f.write("\n")
+        f.write(entry + "\n")
+    return True
 
 
-def _append_entry(log_path: Path, entry: dict) -> None:
-    with log_path.open("a") as f:
-        f.write(json.dumps(entry) + "\n")
-
-
-def _get_voyage_client():
-    try:
-        import voyageai
-    except ImportError:
-        click.echo(
-            "Error: voyageai is not installed. Run: pip install voyageai",
-            err=True,
-        )
-        sys.exit(1)
-
-    api_key = os.environ.get("VOYAGE_API_KEY")
-    if not api_key:
-        click.echo(
-            "Error: VOYAGE_API_KEY environment variable is not set.\n"
-            "Get a key at https://www.voyageai.com",
-            err=True,
-        )
-        sys.exit(1)
-
-    return voyageai.Client(api_key=api_key)
-
-
-def _embed(client, text: str) -> list[float]:
-    result = client.embed([text], model=VOYAGE_MODEL, input_type="document")
-    return result.embeddings[0]
-
-
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    va = np.array(a, dtype=np.float32)
-    vb = np.array(b, dtype=np.float32)
-    denom = np.linalg.norm(va) * np.linalg.norm(vb)
-    if denom == 0:
-        return 0.0
-    return float(np.dot(va, vb) / denom)
-
-
-def _format_entry(entry: dict, show_score: Optional[float] = None) -> str:
+def _format_entry(entry: dict, show_score: float | None = None) -> str:
     ts = entry.get("ts", "")
     try:
         dt = datetime.fromisoformat(ts)
@@ -132,11 +83,40 @@ def main():
 
 
 @main.command()
+def init():
+    """Initialize ailog in the current git repository.
+
+    Creates an empty .ailog log, an ailog.toml config (storage = "cache"),
+    and gitignores the regenerable embedding cache.
+    """
+    repo_root = find_repo_root() or Path.cwd()
+    log_path = repo_root / AILOG_FILE
+
+    created_log = not log_path.exists()
+    if created_log:
+        log_path.touch()
+
+    cfg_path = config_path(repo_root)
+    created_cfg = not cfg_path.exists()
+    if created_cfg:
+        write_config(repo_root, Config(storage="cache"))
+
+    ignored = _ensure_gitignore_entry(repo_root, ".ailog.cache/")
+
+    click.echo(click.style("✓ ailog initialized", fg="green"))
+    click.echo(f"  Log:     {log_path}{'  (created)' if created_log else '  (exists)'}")
+    click.echo(f"  Config:  {cfg_path}{'  (created)' if created_cfg else '  (exists)'}")
+    if ignored:
+        click.echo("  Added .ailog.cache/ to .gitignore")
+
+
+@main.command()
 @click.argument("message")
 @click.option("--agent", "-a", default="ai", show_default=True, help="Agent name (e.g. claude, gpt, human)")
 @click.option("--tag", "-t", multiple=True, help="Tag(s) for this entry (repeatable: -t refactor -t auth)")
 @click.option("--log", "log_path_str", default=None, help="Path to .ailog file (default: auto-detect)")
-def add(message: str, agent: str, tag: tuple, log_path_str: Optional[str]):
+@click.option("--json", "output_json", is_flag=True, help="Emit machine-readable JSON")
+def add(message: str, agent: str, tag: tuple, log_path_str: str | None, output_json: bool):
     """Append a new log entry with an embedded vector.
 
     \b
@@ -144,26 +124,37 @@ def add(message: str, agent: str, tag: tuple, log_path_str: Optional[str]):
       ailog add "Extracted JWT logic into middleware to remove duplication"
       ailog add "Fixed race condition in order processor" -a claude -t bugfix -t async
     """
-    log_path = Path(log_path_str) if log_path_str else _find_log_path()
+    if not message.strip():
+        click.echo("Error: entry message is empty.", err=True)
+        raise SystemExit(1)
 
-    client = _get_voyage_client()
+    log_path, config = _resolve(log_path_str)
 
-    click.echo(f"Embedding entry with {VOYAGE_MODEL}...", err=True)
-    embedding = _embed(client, message)
+    client = get_voyage_client()
 
-    entry = {
-        "id": str(uuid.uuid4()),
-        "ts": datetime.now(timezone.utc).isoformat(),
+    click.echo(f"Embedding entry with {config.model}...", err=True)
+    embedding = embed(client, message, model=config.model)
+
+    entry_id = str(uuid.uuid4())
+    entry: dict = {
+        "id": entry_id,
+        "ts": datetime.now(UTC).isoformat(),
         "agent": agent,
         "tags": list(tag),
         "msg": message,
-        "embedding": embedding,
     }
+    if config.storage == "inline":
+        entry["embedding"] = embedding
 
-    _append_entry(log_path, entry)
+    append_entry(log_path, entry)
 
-    entry_id = entry["id"][:8]
-    click.echo(click.style(f"✓ logged {entry_id}", fg="green"))
+    if config.storage == "cache":
+        upsert_one(log_path, entry_id, message, config.model, embedding)
+
+    if output_json:
+        click.echo(json.dumps({"id": entry_id}))
+    else:
+        click.echo(click.style(f"✓ logged {entry_id[:8]}", fg="green"))
 
 
 @main.command()
@@ -171,7 +162,8 @@ def add(message: str, agent: str, tag: tuple, log_path_str: Optional[str]):
 @click.option("--top", "-k", default=5, show_default=True, help="Number of results to return")
 @click.option("--tag", "-t", multiple=True, help="Filter results to entries with this tag")
 @click.option("--log", "log_path_str", default=None, help="Path to .ailog file")
-def search(query: str, top: int, tag: tuple, log_path_str: Optional[str]):
+@click.option("--json", "output_json", is_flag=True, help="Emit machine-readable JSON")
+def search(query: str, top: int, tag: tuple, log_path_str: str | None, output_json: bool):
     """Search log entries by semantic similarity.
 
     \b
@@ -180,44 +172,89 @@ def search(query: str, top: int, tag: tuple, log_path_str: Optional[str]):
       ailog search "database connection handling" --top 10
       ailog search "refactor" --tag cleanup
     """
-    log_path = Path(log_path_str) if log_path_str else _find_log_path()
-    entries = _load_entries(log_path)
+    log_path, config = _resolve(log_path_str)
+    entries = load_entries(log_path)
 
     if not entries:
-        click.echo("No entries found. Use `ailog add` to log your first entry.")
+        click.echo("[]" if output_json else "No entries found. Use `ailog add` to log your first entry.")
         return
 
-    # Filter entries that have embeddings
-    embedded = [e for e in entries if e.get("embedding")]
-    if not embedded:
-        click.echo("No entries with embeddings found.", err=True)
-        return
-
-    # Apply tag filter
     if tag:
         tag_set = set(tag)
-        embedded = [e for e in embedded if tag_set.intersection(e.get("tags", []))]
-        if not embedded:
-            click.echo(f"No entries found with tag(s): {', '.join(tag)}")
+        entries = [e for e in entries if tag_set.intersection(e.get("tags", []))]
+        if not entries:
+            click.echo("[]" if output_json else f"No entries found with tag(s): {', '.join(tag)}")
             return
 
-    client = _get_voyage_client()
-    click.echo(f"Embedding query with {VOYAGE_MODEL}...", err=True)
+    client = get_voyage_client()
+    click.echo(f"Embedding query with {config.model}...", err=True)
+    query_vec = embed_query(client, query, model=config.model)
 
-    result = client.embed([query], model=VOYAGE_MODEL, input_type="query")
-    query_vec = result.embeddings[0]
+    if config.storage == "inline":
+        vectors = {e["id"]: e["embedding"] for e in entries if e.get("id") and e.get("embedding")}
+    else:
+        vectors, _ = ensure_index(log_path, entries, client, config.model)
 
-    scored = [
-        (e, _cosine_similarity(query_vec, e["embedding"]))
-        for e in embedded
-    ]
-    scored.sort(key=lambda x: x[1], reverse=True)
-    top_results = scored[:top]
+    by_id = {e["id"]: e for e in entries if e.get("id") in vectors}
+    if not by_id:
+        if output_json:
+            click.echo("[]")
+        else:
+            click.echo("No entries with embeddings found.", err=True)
+        return
+
+    ranked = rank(query_vec, [(eid, vectors[eid]) for eid in by_id])
+    top_results = ranked[:top]
+
+    if output_json:
+        payload = [
+            {
+                "id": by_id[eid].get("id"),
+                "ts": by_id[eid].get("ts"),
+                "agent": by_id[eid].get("agent"),
+                "tags": by_id[eid].get("tags", []),
+                "msg": by_id[eid].get("msg"),
+                "score": round(score, 6),
+            }
+            for eid, score in top_results
+        ]
+        click.echo(json.dumps(payload, indent=2))
+        return
 
     click.echo(f"\n{click.style(f'Top {len(top_results)} results for:', bold=True)} {query}\n")
-    for entry, score in top_results:
-        click.echo(_format_entry(entry, show_score=score))
+    for entry_id, score in top_results:
+        click.echo(_format_entry(by_id[entry_id], show_score=score))
         click.echo()
+
+
+@main.command()
+@click.option("--log", "log_path_str", default=None, help="Path to .ailog file")
+def reindex(log_path_str: str | None):
+    """Rebuild the local embedding cache from .ailog.
+
+    Run this after cloning a repo onto a new machine (cache storage mode).
+    """
+    log_path, config = _resolve(log_path_str)
+
+    if config.storage != "cache":
+        click.echo("Storage mode is 'inline' — embeddings live in .ailog, nothing to reindex.")
+        return
+
+    entries = load_entries(log_path)
+    if not entries:
+        click.echo("No entries found.")
+        return
+
+    client = get_voyage_client()
+    click.echo(f"Reindexing {len(entries)} entries with {config.model}...", err=True)
+    vectors, newly_embedded = ensure_index(log_path, entries, client, config.model)
+
+    click.echo(
+        click.style(
+            f"✓ index rebuilt: {len(vectors)} entries cached ({newly_embedded} newly embedded)",
+            fg="green",
+        )
+    )
 
 
 @main.command("log")
@@ -226,7 +263,15 @@ def search(query: str, top: int, tag: tuple, log_path_str: Optional[str]):
 @click.option("--limit", "-n", default=None, type=int, help="Limit number of entries shown")
 @click.option("--oneline", is_flag=True, help="Compact one-line output per entry")
 @click.option("--log", "log_path_str", default=None, help="Path to .ailog file")
-def log_cmd(tag: tuple, agent: Optional[str], limit: Optional[int], oneline: bool, log_path_str: Optional[str]):
+@click.option("--json", "output_json", is_flag=True, help="Emit machine-readable JSON")
+def log_cmd(
+    tag: tuple,
+    agent: str | None,
+    limit: int | None,
+    oneline: bool,
+    log_path_str: str | None,
+    output_json: bool,
+):
     """Show a chronological list of log entries.
 
     \b
@@ -236,28 +281,30 @@ def log_cmd(tag: tuple, agent: Optional[str], limit: Optional[int], oneline: boo
       ailog log --agent claude --limit 20
       ailog log --oneline
     """
-    log_path = Path(log_path_str) if log_path_str else _find_log_path()
-    entries = _load_entries(log_path)
+    log_path, _ = _resolve(log_path_str)
+    entries = load_entries(log_path, drop_embeddings=True)
 
     if not entries:
-        click.echo("No entries found. Use `ailog add` to log your first entry.")
+        click.echo("[]" if output_json else "No entries found. Use `ailog add` to log your first entry.")
         return
 
-    # Filters
     if tag:
         tag_set = set(tag)
         entries = [e for e in entries if tag_set.intersection(e.get("tags", []))]
     if agent:
         entries = [e for e in entries if e.get("agent") == agent]
 
-    # Most recent first
     entries = list(reversed(entries))
 
     if limit:
         entries = entries[:limit]
 
     if not entries:
-        click.echo("No entries match the given filters.")
+        click.echo("[]" if output_json else "No entries match the given filters.")
+        return
+
+    if output_json:
+        click.echo(json.dumps(entries, indent=2))
         return
 
     click.echo(f"{click.style(str(len(entries)), bold=True)} entries\n")
@@ -284,13 +331,17 @@ def log_cmd(tag: tuple, agent: Optional[str], limit: Optional[int], oneline: boo
 
 @main.command()
 @click.option("--log", "log_path_str", default=None, help="Path to .ailog file")
-def stats(log_path_str: Optional[str]):
+@click.option("--json", "output_json", is_flag=True, help="Emit machine-readable JSON")
+def stats(log_path_str: str | None, output_json: bool):
     """Show summary statistics for the log."""
-    log_path = Path(log_path_str) if log_path_str else _find_log_path()
-    entries = _load_entries(log_path)
+    log_path, config = _resolve(log_path_str)
+    entries = load_entries(log_path)
 
     if not entries:
-        click.echo("No entries found.")
+        if output_json:
+            click.echo(json.dumps({"entries": 0}))
+        else:
+            click.echo("No entries found.")
         return
 
     agents: dict[str, int] = {}
@@ -308,9 +359,22 @@ def stats(log_path_str: Optional[str]):
     first_ts = entries[0].get("ts", "")[:10]
     last_ts = entries[-1].get("ts", "")[:10]
 
+    if output_json:
+        click.echo(json.dumps({
+            "file": str(log_path),
+            "storage": config.storage,
+            "entries": len(entries),
+            "inline_embeddings": embedded_count,
+            "span": {"first": first_ts, "last": last_ts},
+            "agents": dict(sorted(agents.items(), key=lambda x: -x[1])),
+            "tags": dict(sorted(all_tags.items(), key=lambda x: -x[1])),
+        }, indent=2))
+        return
+
     click.echo(f"\n{click.style('ailog stats', bold=True)}")
     click.echo(f"  File:     {log_path}")
-    click.echo(f"  Entries:  {len(entries)}  ({embedded_count} with embeddings)")
+    click.echo(f"  Storage:  {config.storage}")
+    click.echo(f"  Entries:  {len(entries)}  ({embedded_count} with inline embeddings)")
     click.echo(f"  Span:     {first_ts} → {last_ts}")
 
     click.echo(f"\n  {click.style('Agents:', bold=True)}")
@@ -327,7 +391,7 @@ def stats(log_path_str: Optional[str]):
 
 @main.command()
 @click.option("--log", "log_path_str", default=None, help="Path to .ailog file")
-def install_hook(log_path_str: Optional[str]):
+def install_hook(log_path_str: str | None):
     """Install a git post-commit hook that links commits to ailog entries.
 
     The hook reads the most recent .ailog entry and appends its ID to the
@@ -336,8 +400,9 @@ def install_hook(log_path_str: Optional[str]):
     hook_path = Path(".git/hooks/post-commit")
     if not Path(".git").exists():
         click.echo("Error: not a git repository (no .git directory found).", err=True)
-        sys.exit(1)
+        raise SystemExit(1)
 
+    hook_marker = "# ailog post-commit hook"
     hook_content = """#!/usr/bin/env bash
 # ailog post-commit hook — links commits to ailog work log entries
 AILOG_FILE=".ailog"
@@ -350,9 +415,13 @@ git interpret-trailers --if-exists addIfDifferent --trailer "Ailog-Entry: $LAST_
 """
 
     if hook_path.exists():
+        if hook_marker in hook_path.read_text():
+            click.echo("ailog post-commit hook already installed — nothing to do.")
+            return
         click.echo(f"Warning: {hook_path} already exists. Appending ailog hook...")
         with hook_path.open("a") as f:
             f.write("\n" + hook_content)
+        hook_path.chmod(0o755)
     else:
         hook_path.write_text(hook_content)
         hook_path.chmod(0o755)

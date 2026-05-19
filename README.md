@@ -40,7 +40,22 @@ export VOYAGE_API_KEY="your-key-here"
 
 Add this to your shell profile (`~/.zshrc`, `~/.bashrc`) to make it permanent.
 
+## Getting started
+
+Initialize ailog inside a git repository:
+
+```bash
+ailog init
+```
+
+This creates an empty `.ailog` log, an `ailog.toml` config, and adds the
+regenerable embedding cache (`.ailog.cache/`) to `.gitignore`. Commit `.ailog`
+and `ailog.toml`; the cache stays local.
+
 ## Usage
+
+> Every command below accepts `--json` for machine-readable output (no colors,
+> no decoration) — useful when another AI tool consumes the log.
 
 ### Adding entries
 
@@ -115,14 +130,32 @@ Link commits to the log entry that motivated them:
 ailog install-hook
 ```
 
-This installs a `post-commit` hook that appends an `Ailog-Entry: <id>` trailer to each commit message, so you can trace from `git log` directly to the reasoning behind a change.
+This installs a `post-commit` hook that appends an `Ailog-Entry: <id>` trailer to each commit message, so you can trace from `git log` directly to the reasoning behind a change. Re-running `ailog install-hook` is safe — it detects an existing ailog hook and does nothing.
 
 ## How it works
 
-- Entries are stored as append-only JSONL in `.ailog` at the repo root
-- Each entry includes the message text and its embedding vector (stored inline)
+- The `.ailog` text log is the source of truth: append-only JSONL at the repo root
 - Search embeds the query with the same model and ranks entries by cosine similarity
-- No external database — everything lives in the file, which you can commit
+- No external database — everything lives in plain files you can commit
+
+### Storage modes
+
+`ailog.toml` selects how embeddings are stored:
+
+| Mode | `.ailog` contains | Embeddings live in | Trade-off |
+|------|-------------------|--------------------|-----------|
+| `cache` (default) | text entries only | gitignored `.ailog.cache/` (SQLite) | clean diffs, small git history; re-embeds once on a fresh clone |
+| `inline` | text + embedding vectors | the committed `.ailog` itself | works fully offline; git history grows with every entry |
+
+In `cache` mode the embedding cache is a **derived artifact** — never committed.
+After cloning the repo onto a new machine, run:
+
+```bash
+ailog reindex
+```
+
+to rebuild it (`search` also rebuilds lazily on first use). Switching the
+`model` in `ailog.toml` and running `ailog reindex` re-embeds everything.
 
 ### Entry format
 
@@ -132,24 +165,25 @@ This installs a `post-commit` hook that appends an `Ailog-Entry: <id>` trailer t
   "ts": "2026-05-18T14:22:00+00:00",
   "agent": "claude",
   "tags": ["auth", "refactor"],
-  "msg": "Extracted JWT validation into middleware...",
-  "embedding": [0.021, -0.043, ...]
+  "msg": "Extracted JWT validation into middleware..."
 }
 ```
+
+In `inline` mode the entry also carries an `"embedding"` field.
 
 ## Embedding model
 
 Uses Voyage AI's `voyage-code-3` model, which is purpose-built for code and mixed code/text retrieval. Anthropic recommends Voyage AI for RAG use cases (they acquired the company).
 
-## .gitignore recommendation
+## Committing the log
 
-The `.ailog` file is meant to be committed — that's the point. But if your entries contain sensitive information, add it to `.gitignore`.
+The `.ailog` file and `ailog.toml` are meant to be committed — that's the point. If your entries contain sensitive information, add `.ailog` to `.gitignore` instead.
 
-If you want to exclude the embeddings from diffs (they're large float arrays), you can add `.ailog` to `.gitattributes` with a diff driver that strips the embedding field for display.
+In `inline` mode the embedding vectors live in `.ailog` and are large float arrays; you can hide them from diffs with a `.gitattributes` diff driver that strips the `embedding` field. In `cache` mode (the default) this is unnecessary — `.ailog` holds only text.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
 
 ## Development
 
@@ -167,16 +201,18 @@ Then run the test suite:
 uv run pytest
 ```
 
-For more verbose output:
+Run with coverage:
 
 ```bash
-uv run pytest -v
+uv run pytest --cov
 ```
 
-To run a specific test file:
+### Linting and type checking
 
 ```bash
-uv run pytest tests/test_ailog.py
+uv run ruff check .
+uv run mypy src
 ```
 
-Tests are configured to run from the `tests/` directory using pytest.
+CI runs the test suite (Python 3.11 and 3.12) plus `ruff` and `mypy` on every
+push and pull request.
