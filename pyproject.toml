@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "ailog"
+name = "lysofdev-ailog"
 version = "1.0.0"
 description = "File-based AI work log with semantic search — a git log for why AI agents made changes"
 readme = "README.md"
