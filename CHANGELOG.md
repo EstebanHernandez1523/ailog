@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.0] - 2026-05-18
 
 ### Added
 - `ailog init` — sets up `.ailog`, `ailog.toml`, and gitignores the cache.

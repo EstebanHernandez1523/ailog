@@ -175,6 +175,14 @@ In `inline` mode the entry also carries an `"embedding"` field.
 
 Uses Voyage AI's `voyage-code-3` model, which is purpose-built for code and mixed code/text retrieval. Anthropic recommends Voyage AI for RAG use cases (they acquired the company).
 
+### Rate limits on the free tier
+
+Voyage AI's free tier allows **200M tokens/month** but caps requests at **3 RPM** until you add a payment method to your account. This limit applies across all API calls — `ailog add` and `ailog search` each consume one request, so running several commands back-to-back will trigger a `RateLimitError`.
+
+To lift the cap: add a payment method at [dashboard.voyageai.com](https://dashboard.voyageai.com/) (the free token allowance still applies). After a few minutes, your rate limit increases to the standard tier.
+
+If you hit the limit, ailog will print a clear error message and exit — no data is lost, and re-running the command once the window resets works fine.
+
 ## Committing the log
 
 The `.ailog` file and `ailog.toml` are meant to be committed — that's the point. If your entries contain sensitive information, add `.ailog` to `.gitignore` instead.

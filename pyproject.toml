@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ailog"
-version = "0.1.0"
+version = "1.0.0"
 description = "File-based AI work log with semantic search — a git log for why AI agents made changes"
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [{ name = "Esteban Hernandez", email = "hernandez.dev.services@gmail.com" }]
 keywords = ["ai", "rag", "devlog", "semantic-search", "llm", "agents"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
