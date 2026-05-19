@@ -122,6 +122,12 @@ ailog stats
     auth: 6
 ```
 
+### Committing the log
+
+The `.ailog` file and `ailog.toml` are meant to be committed — that's the point. If your entries contain sensitive information, add `.ailog` to `.gitignore` instead.
+
+In `inline` mode the embedding vectors live in `.ailog` and are large float arrays; you can hide them from diffs with a `.gitattributes` diff driver that strips the `embedding` field. In `cache` mode (the default) this is unnecessary — `.ailog` holds only text.
+
 ### Git hook
 
 Link commits to the log entry that motivated them:
@@ -142,10 +148,10 @@ This installs a `post-commit` hook that appends an `Ailog-Entry: <id>` trailer t
 
 `ailog.toml` selects how embeddings are stored:
 
-| Mode | `.ailog` contains | Embeddings live in | Trade-off |
-|------|-------------------|--------------------|-----------|
-| `cache` (default) | text entries only | gitignored `.ailog.cache/` (SQLite) | clean diffs, small git history; re-embeds once on a fresh clone |
-| `inline` | text + embedding vectors | the committed `.ailog` itself | works fully offline; git history grows with every entry |
+| Mode              | `.ailog` contains        | Embeddings live in                  | Trade-off                                                       |
+| ----------------- | ------------------------ | ----------------------------------- | --------------------------------------------------------------- |
+| `cache` (default) | text entries only        | gitignored `.ailog.cache/` (SQLite) | clean diffs, small git history; re-embeds once on a fresh clone |
+| `inline`          | text + embedding vectors | the committed `.ailog` itself       | works fully offline; git history grows with every entry         |
 
 In `cache` mode the embedding cache is a **derived artifact** — never committed.
 After cloning the repo onto a new machine, run:
@@ -182,12 +188,6 @@ Voyage AI's free tier allows **200M tokens/month** but caps requests at **3 RPM*
 To lift the cap: add a payment method at [dashboard.voyageai.com](https://dashboard.voyageai.com/) (the free token allowance still applies). After a few minutes, your rate limit increases to the standard tier.
 
 If you hit the limit, ailog will print a clear error message and exit — no data is lost, and re-running the command once the window resets works fine.
-
-## Committing the log
-
-The `.ailog` file and `ailog.toml` are meant to be committed — that's the point. If your entries contain sensitive information, add `.ailog` to `.gitignore` instead.
-
-In `inline` mode the embedding vectors live in `.ailog` and are large float arrays; you can hide them from diffs with a `.gitattributes` diff driver that strips the `embedding` field. In `cache` mode (the default) this is unnecessary — `.ailog` holds only text.
 
 ## License
 
